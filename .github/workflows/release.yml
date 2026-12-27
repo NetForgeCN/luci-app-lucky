@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create or update (e.g. v1.0.0-r9)'
+        description: 'Release tag to create or update (e.g. v1.0.0-r10)'
         required: true
         type: string
 
@@ -59,11 +59,11 @@ jobs:
         run: |
           set -eu
           base="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64"
-          curl -fsSL -o sdk.archive "${base}/${{ matrix.sdk }}"
+          curl -fsSL -o "${{ matrix.sdk }}" "${base}/${{ matrix.sdk }}"
           curl -fsSL -o sdk.sha256sums "${base}/sha256sums"
-          grep -F "${{ matrix.sdk }}" sdk.sha256sums | sha256sum -c -
+          grep -F " *${{ matrix.sdk }}" sdk.sha256sums | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/sdk"
-          tar -xf sdk.archive -C "$RUNNER_TEMP/sdk" --strip-components=1
+          tar -xf "${{ matrix.sdk }}" -C "$RUNNER_TEMP/sdk" --strip-components=1
           echo "SDK_DIR=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
 
       - name: Prepare the package inside the SDK

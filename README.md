@@ -162,7 +162,7 @@ file build_dir/target-*/root-*/usr/bin/lucky     # statically linked
 
 ```sh
 sh lucky-openwrt-upgrade.sh                       # 自动取最新 release
-VERSION=1.0.0-r9 sh lucky-openwrt-upgrade.sh      # 固定版本
+VERSION=1.0.0-r10 sh lucky-openwrt-upgrade.sh      # 固定版本
 ```
 
 保留的每日 `bump.yml` 只更新仓库里钉死的核心版本与哈希（下次编译固件生效），与发布/在线更新互不冲突。

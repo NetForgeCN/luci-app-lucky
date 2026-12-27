@@ -3,7 +3,7 @@
 #
 # Run on the router as root:
 #   sh lucky-openwrt-upgrade.sh                       # auto-detect latest release
-#   VERSION=1.0.0-r9 sh lucky-openwrt-upgrade.sh      # pin a specific release
+#   VERSION=1.0.0-r10 sh lucky-openwrt-upgrade.sh      # pin a specific release
 #
 # What it does:
 #   1. Detects apk (OpenWrt 24.10+/25.12) or opkg (22.03/23.05).
