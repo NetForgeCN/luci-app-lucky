@@ -110,7 +110,7 @@ pass 'T7 key whitelist and atomic lock work'
 
 # T8: files created by the gate must be root-only from creation (umask 077).
 "$G" set AdminWebListenPort 16603 "$D" || fail 'T8 set failed'
-mode=$(stat -f '%Lp' "$D/lucky_base.lkcf" 2>/dev/null || stat -c '%a' "$D/lucky_base.lkcf")
+mode=$(stat -c '%a' "$D/lucky_base.lkcf" 2>/dev/null || stat -f '%Lp' "$D/lucky_base.lkcf")
 [ "$mode" = 600 ] || fail "T8 gate-created file mode was $mode, expected 600"
 pass 'T8 gate-created files use umask 077'
 
