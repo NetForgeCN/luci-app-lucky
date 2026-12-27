@@ -1,0 +1,146 @@
+name: Release (x86_64 only)
+
+# Builds and publishes OpenWrt packages exclusively for the x86_64 target.
+# The Lucky core is bundled at firmware build time and pinned in lucky/Makefile;
+# this workflow publishes the LuCI integration package plus an x86_64 core
+# package for reference. The on-device upgrade script installs only the LuCI
+# package and never replaces /usr/bin/lucky.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (e.g. v1.0.0-r8)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-lucky-x86
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: '25.12.7'
+            sdk: 'openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst'
+            ext: 'apk'
+          - release: '23.05.5'
+            sdk: 'openwrt-sdk-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz'
+            ext: 'ipk'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify the repository before building
+        run: |
+          set -eu
+          sh -n root/usr/libexec/lucky-gate
+          sh -n lucky/files/lucky.init
+          sh -n root/etc/uci-defaults/66_luci-lucky
+          node --check htdocs/luci-static/resources/view/lucky/config.js
+          python3 scripts/verify-bundle.py
+          sh scripts/test-gate.sh
+          sh scripts/check.sh
+
+      - name: Install zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+
+      - name: Download and verify the x86_64 SDK
+        run: |
+          set -eu
+          base="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64"
+          curl -fsSL -o sdk.archive "${base}/${{ matrix.sdk }}"
+          curl -fsSL -o sdk.sha256sums "${base}/sha256sums"
+          grep -F "${{ matrix.sdk }}" sdk.sha256sums | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar -xf sdk.archive -C "$RUNNER_TEMP/sdk" --strip-components=1
+          echo "SDK_DIR=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+
+      - name: Prepare the package inside the SDK
+        run: |
+          set -eu
+          cd "$SDK_DIR"
+          ./scripts/feeds update luci
+          ./scripts/feeds install -a
+          rm -rf package/luci-app-lucky
+          ln -s "$GITHUB_WORKSPACE" package/luci-app-lucky
+          make defconfig
+
+      - name: Build x86_64 packages
+        run: |
+          set -eu
+          cd "$SDK_DIR"
+          make package/lucky/compile V=s
+          make package/luci-app-lucky/compile V=s
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find bin/packages -type f \( -name 'lucky_*.${{ matrix.ext }}' -o -name 'luci-app-lucky_*.${{ matrix.ext }}' \) \
+            -exec cp -f {} "$GITHUB_WORKSPACE/dist/" \;
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86-${{ matrix.release }}-${{ matrix.ext }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate sha256sums.txt
+        working-directory: dist
+        run: |
+          set -eu
+          sha256sum *.apk *.ipk > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          case "$tag" in v*) ;; *) tag="v$tag" ;; esac
+          echo "value=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          set -eu
+          notes=$(mktemp)
+          cat > "$notes" <<EOF
+          ## Lucky LuCI app (x86_64 only)
+
+          - Core version is pinned at build time in \`lucky/Makefile\` (3.8.1).
+          - \`lucky_*.apk/.ipk\` is the x86_64 bundled core package for reference.
+          - \`luci-app-lucky_*.apk/.ipk\` is the LuCI integration package; the
+            on-device upgrade script installs this package only and does not
+            replace \`/usr/bin/lucky\`.
+          - Built with OpenWrt 25.12.7 (apk) and 23.05.5 (ipk) x86_64 SDKs.
+          - Verify with \`sha256sum -c sha256sums.txt\`.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file "$notes"
+          fi

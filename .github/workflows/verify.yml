@@ -23,7 +23,7 @@ jobs:
 
       - name: Shell syntax
         run: |
-          for f in lucky/files/lucky.init root/etc/uci-defaults/66_luci-lucky root/usr/bin/luckyarch; do
+          for f in lucky/files/lucky.init root/etc/uci-defaults/66_luci-lucky root/usr/bin/luckyarch root/usr/libexec/lucky-gate; do
             sh -n "$f"
           done
 
@@ -32,6 +32,12 @@ jobs:
 
       - name: Bundle contract
         run: python3 scripts/verify-bundle.py
+
+      - name: Gate behaviour tests
+        run: sh scripts/test-gate.sh
+
+      - name: Upgrade script behaviour tests
+        run: sh scripts/test-upgrade.sh
 
       - name: Set up Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
