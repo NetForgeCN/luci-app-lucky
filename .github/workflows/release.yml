@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create or update (e.g. v1.0.0-r10)'
+        description: 'Release tag to create or update (e.g. v1.0.0-r11)'
         required: true
         type: string
 
@@ -80,8 +80,13 @@ jobs:
         run: |
           set -eu
           cd "$SDK_DIR"
-          make package/lucky/compile V=s
-          make package/luci-app-lucky/compile V=s
+          # SDKs ship without Lua development headers; lucihttp (a luci-base
+          # build dependency) needs lua.h from package/utils/lua. FORCE=1
+          # bypasses the legacy GNU-install prereq check on 23.05 runners
+          # where /usr/bin/install is provided by uutils coreutils.
+          make package/utils/lua/compile V=s FORCE=1
+          make package/lucky/compile V=s FORCE=1
+          make package/luci-app-lucky/compile V=s FORCE=1
           mkdir -p "$GITHUB_WORKSPACE/dist"
           find bin/packages -type f \( -name 'lucky_*.${{ matrix.ext }}' -o -name 'luci-app-lucky_*.${{ matrix.ext }}' \) \
             -exec cp -f {} "$GITHUB_WORKSPACE/dist/" \;
