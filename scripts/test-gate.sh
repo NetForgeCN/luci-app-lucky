@@ -1,5 +1,7 @@
 #!/bin/sh
 # Behaviour tests for lucky-gate using a stub core binary.
+# The stub reproduces Lucky 3.8.1's real credential storage: -setconf writes
+# into lucky_base.lkcf and does NOT create admin.toml or lucky.conf.
 # Never touches /usr/bin/lucky or system credential files.
 set -eu
 
@@ -8,7 +10,7 @@ SRC="$ROOT/root/usr/libexec/lucky-gate"
 TMP=$(mktemp -d /tmp/lucky-gate-test.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
-mkdir -p "$TMP/bin" "$TMP/conf" "$TMP/conf2" "$TMP/lock" "$TMP/outside"
+mkdir -p "$TMP/bin" "$TMP/conf" "$TMP/conf2" "$TMP/fresh" "$TMP/lock" "$TMP/outside"
 sed \
 	-e "s|^PROG=/usr/bin/lucky|PROG=$TMP/bin/luckystub|" \
 	-e "s|^CURRENT_CRED_FILE=/etc/lucky-current-credentials|CURRENT_CRED_FILE=$TMP/current|" \
@@ -29,21 +31,18 @@ if [ "$1" = "-baseConfInfo" ]; then
 	exit 0
 fi
 if [ "$1" = "-setconf" ]; then
-	dir='' key=''
+	dir='' key='' value=''
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
 			-cd) dir="$2"; shift 2 ;;
 			-key) key="$2"; shift 2 ;;
+			-value) value="$2"; shift 2 ;;
 			*) shift ;;
 		esac
 	done
 	[ -n "$dir" ] || exit 1
-	case "$key" in
-		AdminAccount|AdminPassword)
-			printf 'hashed:%s\n' "$key" >> "$dir/admin.toml" ;;
-		*)
-			printf '{"BaseConfigure":{}}\n' > "$dir/lucky_base.lkcf" ;;
-	esac
+	printf 'CLKCF:%s=%s\n' "$key" "$value" >> "$dir/lucky_base.lkcf"
+	chmod 600 "$dir/lucky_base.lkcf"
 fi
 exit 0
 EOF
@@ -57,8 +56,8 @@ pass() { printf 'ok   %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
 
 # T1: reveal JSON must survive tabs, quotes and backslashes in the password.
-printf 'hashed-admin\n' > "$D/admin.toml"
-FP=$(sha256sum "$D/admin.toml" | cut -d' ' -f1)
+printf 'CLKCF:hashed-admin\n' > "$D/lucky_base.lkcf"
+FP=$(sha256sum "$D/lucky_base.lkcf" | cut -d' ' -f1)
 printf 'configdir: %s\nfingerprint: %s\n' "$D" "$FP" > "$TMP/current.meta"
 printf 'account: admTest1234\npassword: Str0ng\t"Ab\\7\n' > "$TMP/current"
 OUT=$("$G" reveal "$D") || fail 'T1 reveal failed'
@@ -71,22 +70,22 @@ let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{
 pass 'T1 reveal escapes control characters into valid JSON'
 
 # T2: seed must not overwrite an existing credential when state is missing.
-printf 'existing-credential\n' > "$TMP/conf2/admin.toml"
+printf 'CLKCF:existing-credential\n' > "$TMP/conf2/lucky_base.lkcf"
 printf 'AdminAccount=strong\n' > "$TMP/conf2/.netforge-cred-state"
 if "$G" seed "$TMP/conf2" >/dev/null 2>&1; then fail 'T2 seed overwrote an existing credential'; fi
-[ "$(cat "$TMP/conf2/admin.toml")" = "existing-credential" ] || fail 'T2 credential changed'
+[ "$(cat "$TMP/conf2/lucky_base.lkcf")" = 'CLKCF:existing-credential' ] || fail 'T2 credential changed'
 pass 'T2 seed refuses to overwrite an existing credential without strong state'
 
-# T3: check-cred blocks a missing credential file.
+# T3: check-cred blocks a missing credential database.
 printf 'AdminAccount=strong\nAdminPassword=strong\n' > "$D/.netforge-cred-state"
 "$G" check-cred "$D" || fail 'T3 check-cred rejected a strong credential'
-rm -f "$D/admin.toml"
+rm -f "$D/lucky_base.lkcf"
 if "$G" check-cred "$D" >/dev/null 2>&1; then fail 'T3 check-cred accepted a missing credential'; fi
-printf 'hashed-admin\n' > "$D/admin.toml"
-pass 'T3 check-cred refuses to start without an administrator file'
+printf 'CLKCF:hashed-admin\n' > "$D/lucky_base.lkcf"
+pass 'T3 check-cred refuses to start without an administrator credential'
 
 # T4: reveal refuses a stale mirror after an out-of-band password change.
-printf 'hashed-admin-rotated-out-of-band\n' > "$D/admin.toml"
+printf 'CLKCF:hashed-admin-rotated-out-of-band\n' > "$D/lucky_base.lkcf"
 if "$G" reveal "$D" >/dev/null 2>&1; then fail 'T4 reveal served a stale mirror'; fi
 pass 'T4 reveal detects out-of-band credential changes'
 
@@ -120,11 +119,41 @@ rm -f "$D/.netforge-cred-state"
 printf 'AdminAccount=strong\nAdminPassword=strong\n' > "$D/.netforge-cred-state"
 pass 'T9 missing state marker does not brick an existing installation'
 
-# T10: an incomplete credential mirror must be refused.
+# T10: on a real 3.8.1 layout (no admin.toml), seed must immediately be revealable.
+"$G" seed "$TMP/fresh" || fail 'T10 seed failed'
+OUT=$("$G" reveal "$TMP/fresh") || fail 'T10 reveal after seed failed'
+printf '%s\n' "$OUT" | node -e "
+let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{
+  const c=JSON.parse(s);
+  if (!/^adm[A-Za-z0-9]{10}$/.test(c.account) || c.password.length < 20)
+    process.exit(1);
+});" || fail 'T10 seeded credential mismatch'
+pass 'T10 reveal succeeds immediately after seed on the 3.8.1 layout'
+
+# T11: setting credentials through LuCI must immediately be revealable.
+"$G" set AdminPassword 'Str0ng!New9' "$TMP/fresh" || fail 'T11 set AdminPassword failed'
+OUT=$("$G" reveal "$TMP/fresh") || fail 'T11 reveal after credential update failed'
+printf '%s\n' "$OUT" | node -e "
+let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{
+  const c=JSON.parse(s);
+  if (c.password !== 'Str0ng!New9') process.exit(1);
+});" || fail 'T11 reveal returned an outdated password'
+pass 'T11 reveal succeeds immediately after setting credentials'
+
+# T12: unrelated LuCI writes keep the mirror fresh; out-of-band edits still invalidate it.
+"$G" set AdminWebListenPort 16602 "$TMP/fresh" || fail 'T12 set AdminWebListenPort failed'
+"$G" reveal "$TMP/fresh" >/dev/null || fail 'T12 reveal broke after an unrelated config write'
+printf 'CLKCF:out-of-band\n' >> "$TMP/fresh/lucky_base.lkcf"
+if "$G" reveal "$TMP/fresh" >/dev/null 2>&1; then
+	fail 'T12 reveal served a stale mirror after an out-of-band change'
+fi
+pass 'T12 unrelated writes keep mirror fresh and out-of-band edits invalidate it'
+
+# T13: an incomplete credential mirror must be refused.
 rm -f "$TMP/current"
 if "$G" set AdminPassword 'Str0ng!New9' "$D" >/dev/null 2>&1; then
-	fail 'T10 accepted a credential update with an incomplete mirror'
+	fail 'T13 accepted a credential update with an incomplete mirror'
 fi
-pass 'T10 incomplete credential mirror is refused'
+pass 'T13 incomplete credential mirror is refused'
 
 printf '\nall gate behaviour tests passed\n'

@@ -72,11 +72,11 @@ scripts/bump-version.py
 ## r8 安全加固
 
 - `reveal`（查看明文凭据）从主 ACL 组移到独立的 `luci-app-lucky-credentials` 组，并要求重新输入 LuCI 登录密码（rpcd `session.login` 校验）。
-- `reveal` 的 root-only 凭据镜像记录 `admin.toml` 的 sha256 指纹；若用户在 Lucky 自带后台改了密码，镜像立即失效并拒绝返回过期明文；`info` 输出 `CredentialMirrorStale` 供前端提示。
+- `reveal` 的 root-only 凭据镜像记录核心凭据库 `lucky_base.lkcf`（及旧版 `admin.toml` / `lucky.conf`，若存在）的组合 sha256 指纹，LuCI 每次成功写入后同步刷新；若用户在 Lucky 自带后台改了密码，镜像立即失效并拒绝返回过期明文；`info` 输出 `CredentialMirrorStale` 供前端提示。
 - `seed` 失败不再静默忽略；`lucky.init` 启动前调用 `lucky-gate check-cred`，凭据缺失或状态不明时拒绝启动，杜绝回落到 `666/666`。已有凭据但缺状态标记时 `seed` 拒绝覆盖。
 - 网关补齐：`umask 077`（凭据文件从创建起即 root-only，消除 `chmod 600` 前的可读窗口）、完整 JSON 控制字符转义、逐级 configdir 符号链接校验、`-value` 前导 `-` 拦截、原子锁目录串行化（含锁归属标记，防止误删他人锁）、失败写入回滚、按操作前运行状态恢复服务、所有配置变更纳入审计。
 - `bump-version.py` 增加官网 `checksums.txt` 交叉校验，不一致则 fail-closed 保留旧 pin；每日自动检查与提交机制不变。
-- **已知限制**：核心 3.8.1 的密码以 bcrypt 哈希存于 `admin.toml`，无法从核心反推明文，因此 LuCI 无法探测「用户绕过 LuCI 直接在 Lucky 后台改成弱口令」的情况；rpcd 的 `file exec` 不向子进程传递客户端 IP/用户，审计日志只记录操作类型、时间与 configdir，不声称记录来源地址。
+- **已知限制**：核心 3.8.1 的凭据加密存于 `lucky_base.lkcf`，无法从核心反推明文，因此 LuCI 无法探测「用户绕过 LuCI 直接在 Lucky 后台改成弱口令」的情况；rpcd 的 `file exec` 不向子进程传递客户端 IP/用户，审计日志只记录操作类型、时间与 configdir，不声称记录来源地址。
 
 ## 全功能审查（r4 顺带修掉的问题）
 
@@ -162,7 +162,7 @@ file build_dir/target-*/root-*/usr/bin/lucky     # statically linked
 
 ```sh
 sh lucky-openwrt-upgrade.sh                       # 自动取最新 release
-VERSION=1.0.0-r12 sh lucky-openwrt-upgrade.sh      # 固定版本
+VERSION=1.0.0-r13 sh lucky-openwrt-upgrade.sh      # 固定版本
 ```
 
 保留的每日 `bump.yml` 只更新仓库里钉死的核心版本与哈希（下次编译固件生效），与发布/在线更新互不冲突。

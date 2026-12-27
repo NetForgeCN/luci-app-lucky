@@ -19,11 +19,14 @@
 # file-exec interface does not pass the requester's source address to the child
 # process, so no IP claim is made here.
 #
-# The 3.8.1 core stores the administrator account in a root-only, hashed
-# admin.toml (bcrypt); the plaintext cannot be recovered from the core. The
-# mirror therefore records the sha256 fingerprint of admin.toml at write time.
-# If the administrator changes the password inside Lucky's own Web UI, the
-# fingerprint no longer matches and reveal/info refuse to serve a stale secret.
+# The 3.8.1 core encrypts the administrator credential into its own
+# lucky_base.lkcf database (verified against the bundled binary: -setconf
+# changes that file's sha256 while the daemon leaves it untouched at runtime).
+# Older/optional layouts used admin.toml or lucky.conf. The mirror therefore
+# records a combined sha256 fingerprint of the credential-bearing core files
+# at write time, and refreshes it after every successful LuCI write. If the
+# administrator changes the password inside Lucky's own Web UI, the fingerprint
+# no longer matches and reveal/info refuse to serve a stale secret.
 #
 # The core also holds an exclusive lock on its config directory while it runs.
 # -setconf starts its own short-lived "host" and fails with
@@ -106,18 +109,32 @@ valid_confdir() {
 state_file() { printf '%s/%s' "$1" "$STATE_NAME"; }
 first_file() { printf '%s/%s' "$1" "$FIRST_NAME"; }
 
-# The core's administrator credential file (3.8.1+). Older layout used
-# lucky.conf; accept either so existing installations keep working.
+# Legacy/optional plaintext-adjacent credential files. 3.8.1 keeps the
+# administrator credential inside lucky_base.lkcf instead.
 cred_file() {
 	[ -f "$1/admin.toml" ] && { printf '%s/admin.toml' "$1"; return 0; }
 	[ -f "$1/lucky.conf" ] && { printf '%s/lucky.conf' "$1"; return 0; }
 	return 1
 }
 
+# Stable fingerprint of every file that can hold the core's administrator
+# credential. Never return an empty fingerprint: an empty value would make
+# mirror_fresh() reject every reveal, including the credential just written.
 cred_fingerprint() {
-	local f
-	f=$(cred_file "$1") || return 1
-	sha256sum "$f" 2>/dev/null | cut -d' ' -f1
+	local dir="$1" f parts='' h
+	if [ -f "$dir/lucky_base.lkcf" ]; then
+		h=$(sha256sum "$dir/lucky_base.lkcf" 2>/dev/null | cut -d' ' -f1)
+		[ -n "$h" ] && parts="$h"
+	fi
+	if f=$(cred_file "$dir" 2>/dev/null); then
+		h=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+		[ -n "$h" ] && parts="$parts $h"
+	fi
+	[ -n "$parts" ] || return 1
+	case "$parts" in
+		*' '*) printf '%s' "$parts" | sha256sum | cut -d' ' -f1 ;;
+		*) printf '%s' "$parts" ;;
+	esac
 }
 
 weak_account() {
@@ -208,6 +225,7 @@ current_cred_write() {
 	printf '%s\n' "account: $account" "password: $password" >"$tmp" 2>/dev/null || return 1
 	chmod 600 "$tmp" 2>/dev/null || true
 	fp=$(cred_fingerprint "$dir" 2>/dev/null || true)
+	[ -n "$fp" ] || { rm -f "$tmp" "$meta_tmp" 2>/dev/null || true; return 1; }
 	printf 'configdir: %s\nfingerprint: %s\n' "$dir" "$fp" >"$meta_tmp" 2>/dev/null || return 1
 	chmod 600 "$meta_tmp" 2>/dev/null || true
 	mv -f "$tmp" "$CURRENT_CRED_FILE" 2>/dev/null || return 1
@@ -230,6 +248,20 @@ current_cred_update() {
 	# A mirror with an empty half cannot serve reveal; require a complete pair.
 	[ -n "$account" ] && [ -n "$password" ] || return 1
 	current_cred_write "$account" "$password" "$dir"
+}
+
+# Any LuCI write to the core rewrites lucky_base.lkcf, so refresh the mirror's
+# fingerprint without touching the saved plaintext. Otherwise an unrelated
+# settings change (e.g. the admin port) would make reveal look stale.
+current_cred_refresh_meta() {
+	local dir="$1" fp meta_tmp
+	[ -r "$CURRENT_CRED_FILE" ] || return 0
+	fp=$(cred_fingerprint "$dir") || return 1
+	meta_tmp="$CURRENT_CRED_META.tmp.$$"
+	printf 'configdir: %s\nfingerprint: %s\n' "$dir" "$fp" >"$meta_tmp" 2>/dev/null || return 1
+	chmod 600 "$meta_tmp" 2>/dev/null || true
+	mv -f "$meta_tmp" "$CURRENT_CRED_META" 2>/dev/null || return 1
+	return 0
 }
 
 mirror_fresh() {
@@ -275,7 +307,7 @@ cmd_info() {
 	local dir="$1" json weak first stale out account=''
 	valid_confdir "$dir" || fail "invalid configdir: $dir"
 	json=$(read_conf "$dir")
-	if state_strong "$dir" && cred_file "$dir" >/dev/null 2>&1; then
+	if state_strong "$dir" && cred_fingerprint "$dir" >/dev/null 2>&1; then
 		weak=false
 	else
 		weak=true
@@ -372,10 +404,14 @@ cmd_set() {
 			state_set "$dir" "$key"
 			# Keep the root-only reveal mirror in sync with what we just wrote.
 			# Failure to mirror must not silently break reveal; surface it.
-			current_cred_update "$key" "$value" "$dir" || fail "cannot update credential mirror"
-			audit "credential $key updated via LuCI (configdir: $dir)"
-			;;
+		current_cred_update "$key" "$value" "$dir" || fail "cannot update credential mirror"
+		audit "credential $key updated via LuCI (configdir: $dir)"
+		;;
 	esac
+	if [ "$key" != AdminAccount ] && [ "$key" != AdminPassword ]; then
+		current_cred_refresh_meta "$dir" ||
+			log "cannot refresh credential mirror fingerprint after $key update"
+	fi
 	# The seeded password is dead the moment a real one is installed; keeping a
 	# plaintext copy on flash after that is pure liability. The file only exists
 	# so the first-login dialog can be reopened *before* the user replaces it.
@@ -433,7 +469,7 @@ cmd_check_cred() {
 	[ "$#" -eq 1 ] || fail "usage: lucky-gate check-cred <configdir>"
 	local dir="$1"
 	valid_confdir "$dir" || fail "invalid configdir: $dir"
-	cred_file "$dir" >/dev/null 2>&1 ||
+	cred_fingerprint "$dir" >/dev/null 2>&1 ||
 		fail "no Lucky administrator credential found (refusing default 666/666)"
 	# A missing state marker must not brick an installation that already has a
 	# real administrator file (e.g. upgraded from an older revision): start with
@@ -454,7 +490,7 @@ cmd_seed() {
 	lock_acquire
 	# Never overwrite an existing credential when the state marker is missing
 	# (e.g. upgrading from an older revision or an accidentally deleted file).
-	if cred_file "$dir" >/dev/null 2>&1; then
+	if cred_fingerprint "$dir" >/dev/null 2>&1; then
 		state_strong "$dir" || fail "existing Lucky credentials found without a strong-state marker; refusing to overwrite"
 		return 0
 	fi
@@ -474,7 +510,7 @@ cmd_seed() {
 		fail "cannot seed a random Lucky account"
 	"$PROG" -setconf -key AdminPassword -value "$password" -cd "$dir" >/dev/null 2>&1 ||
 		fail "cannot seed a random Lucky password"
-	cred_file "$dir" >/dev/null 2>&1 || fail "seeded credentials were not persisted by the core"
+	cred_fingerprint "$dir" >/dev/null 2>&1 || fail "seeded credentials were not persisted by the core"
 	state_set "$dir" AdminAccount
 	state_set "$dir" AdminPassword
 	: >"$(first_file "$dir")" || fail "cannot create the first-login marker"
