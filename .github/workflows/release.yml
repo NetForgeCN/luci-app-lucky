@@ -1,151 +1,196 @@
-name: Release (x86_64 only)
+name: Standalone release
 
-# Builds and publishes OpenWrt packages exclusively for the x86_64 target.
-# The Lucky core is bundled at firmware build time and pinned in lucky/Makefile;
-# this workflow publishes the LuCI integration package plus an x86_64 core
-# package for reference. The on-device upgrade script installs only the LuCI
-# package and never replaces /usr/bin/lucky.
+# Independent build-and-release from this repository's source alone.
+#
+# Target firmware: OpenWrt 25.12.7 x86_64 (apk-tools 3.x native ADB packages).
+# The Lucky core (/usr/bin/lucky) is pinned and bundled into the firmware at
+# build time by lucky/Makefile; this release publishes ONLY the LuCI
+# integration package and its zh-cn translation. No SDK, no cross toolchain,
+# no firmware build, and no buddycompile dependency.
+#
+# Trigger: push an immutable version tag matching PKG_VERSION-rPKG_RELEASE
+#   git tag v1.0.0-r12 && git push origin v1.0.0-r12
+# or dispatch with an explicit version.
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*.[0-9]*.[0-9]*-r[0-9]*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag to create or update (e.g. v1.0.0-r11)'
+      version:
+        description: 'Version to publish (X.Y.Z-rN); must match the root Makefile'
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-lucky-x86
+  group: standalone-release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # Pinned LuCI 25.12 client for the DOM regression suite (branch openwrt-25.12).
+  LUCI_CLIENT_COMMIT: a3a5e96149f527eebdb40e7ef50d7f78ce27e2f2
 
 jobs:
   build:
+    name: Validate and build packages
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - release: '25.12.7'
-            sdk: 'openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst'
-            ext: 'apk'
-          - release: '23.05.5'
-            sdk: 'openwrt-sdk-23.05.5-x86-64_gcc-12.3.0_musl.Linux-x86_64.tar.xz'
-            ext: 'ipk'
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Verify the repository before building
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Resolve and validate version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          set -eu
-          sh -n root/usr/libexec/lucky-gate
-          sh -n lucky/files/lucky.init
-          sh -n root/etc/uci-defaults/66_luci-lucky
-          node --check htdocs/luci-static/resources/view/lucky/config.js
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            version="${REF_NAME#v}"
+          fi
+          pkg_version="$(sed -n 's/^PKG_VERSION:=//p' Makefile | head -n 1)"
+          pkg_release="$(sed -n 's/^PKG_RELEASE:=//p' Makefile | head -n 1)"
+          expected="${pkg_version}-r${pkg_release}"
+          if [ "$version" != "$expected" ]; then
+            echo "version $version does not match Makefile ${expected}" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The DOM suite runs against the real LuCI client of the target release,
+      # not a stub. Pinning the commit prevents upstream drift from turning a
+      # release red without a change in this repository.
+      - name: Fetch the LuCI client (openwrt-25.12)
+        run: |
+          set -euo pipefail
+          git init --quiet "$RUNNER_TEMP/luci"
+          git -C "$RUNNER_TEMP/luci" remote add origin https://github.com/openwrt/luci
+          git -C "$RUNNER_TEMP/luci" fetch --quiet --depth 1 origin "$LUCI_CLIENT_COMMIT"
+          git -C "$RUNNER_TEMP/luci" checkout --quiet FETCH_HEAD
+          echo "LUCI_RES=$RUNNER_TEMP/luci/modules/luci-base/htdocs/luci-static/resources" >> "$GITHUB_ENV"
+
+      - name: Install jsdom harness
+        run: |
+          set -euo pipefail
+          npm install --quiet --no-save --no-audit --no-fund \
+            --prefix "$RUNNER_TEMP/jsdom" jsdom@31.0.1
+          ln -s "$RUNNER_TEMP/jsdom/node_modules" node_modules
+
+      - name: Full regression suite
+        run: |
+          set -euo pipefail
+          LUCI_RES="$LUCI_RES" LUCI_REQUIRE=1 sh scripts/check.sh
           python3 scripts/verify-bundle.py
           sh scripts/test-gate.sh
-          sh scripts/check.sh
+          sh scripts/test-upgrade.sh
 
-      - name: Install zstd
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
-
-      - name: Download and verify the x86_64 SDK
+      - name: Build native ADB .apk and .ipk packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          set -eu
-          base="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64"
-          curl -fsSL -o "${{ matrix.sdk }}" "${base}/${{ matrix.sdk }}"
-          curl -fsSL -o sdk.sha256sums "${base}/sha256sums"
-          grep -F " *${{ matrix.sdk }}" sdk.sha256sums | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/sdk"
-          tar -xf "${{ matrix.sdk }}" -C "$RUNNER_TEMP/sdk" --strip-components=1
-          echo "SDK_DIR=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+          set -euo pipefail
+          # OpenWrt 25.12 ships apk-tools 3.x (ADB container, "ADBd" magic).
+          # Alpine 3.23 carries apk-tools 3.x from the same upstream, so
+          # `apk mkpkg` here produces byte-compatible native apks without
+          # cloning or compiling the whole OpenWrt tree. GNU tar is added for
+          # the .ipk ar archive (--format=ustar).
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            alpine:3.23 sh -euxc '
+              apk add --no-cache nodejs tar binutils
+              apk --version | grep -q "^apk-tools 3\." || {
+                echo "expected apk-tools 3.x for ADB packages" >&2; exit 1;
+              }
+              APK_TOOL="$(command -v apk)" \
+                sh scripts/build-luci-package.sh "$1" dist
+            ' sh "$VERSION"
+          for apk_file in dist/*.apk; do
+            [ "$(head -c 4 "$apk_file")" = "ADBd" ] || {
+              echo "$apk_file is not a native ADB apk" >&2
+              exit 1
+            }
+          done
+          (cd dist && sha256sum -c sha256sums.txt)
+          ls -lh dist/
 
-      - name: Prepare the package inside the SDK
-        run: |
-          set -eu
-          cd "$SDK_DIR"
-          ./scripts/feeds update luci
-          ./scripts/feeds install -a
-          rm -rf package/luci-app-lucky
-          ln -s "$GITHUB_WORKSPACE" package/luci-app-lucky
-          make defconfig
-
-      - name: Build x86_64 packages
-        run: |
-          set -eu
-          cd "$SDK_DIR"
-          # SDKs ship without Lua development headers; lucihttp (a luci-base
-          # build dependency) needs lua.h from package/utils/lua. FORCE=1
-          # bypasses the legacy GNU-install prereq check on 23.05 runners
-          # where /usr/bin/install is provided by uutils coreutils.
-          make package/utils/lua/compile V=s FORCE=1
-          make package/lucky/compile V=s FORCE=1
-          make package/luci-app-lucky/compile V=s FORCE=1
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          find bin/packages -type f \( -name 'lucky_*.${{ matrix.ext }}' -o -name 'luci-app-lucky_*.${{ matrix.ext }}' \) \
-            -exec cp -f {} "$GITHUB_WORKSPACE/dist/" \;
-          ls -lh "$GITHUB_WORKSPACE/dist"
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload assembled release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: x86-${{ matrix.release }}-${{ matrix.ext }}
+          name: standalone-release-assets
           path: dist/*
+          if-no-files-found: error
+          retention-days: 14
 
   publish:
+    name: Publish standalone release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - name: Download assembled release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: dist
-          merge-multiple: true
+          name: standalone-release-assets
+          path: release
 
-      - name: Generate sha256sums.txt
-        working-directory: dist
+      - name: Re-verify checksums before publishing
+        shell: bash
         run: |
-          set -eu
-          sha256sum *.apk *.ipk > sha256sums.txt
-          cat sha256sums.txt
+          set -euo pipefail
+          (cd release && sha256sum -c sha256sums.txt)
 
-      - name: Resolve release tag
-        id: tag
+      - name: Publish immutable release
+        shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -eu
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          case "$tag" in v*) ;; *) tag="v$tag" ;; esac
-          echo "value=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.tag.outputs.value }}
-        run: |
-          set -eu
-          notes=$(mktemp)
-          cat > "$notes" <<EOF
-          ## Lucky LuCI app (x86_64 only)
-
-          - Core version is pinned at build time in \`lucky/Makefile\` (3.8.1).
-          - \`lucky_*.apk/.ipk\` is the x86_64 bundled core package for reference.
-          - \`luci-app-lucky_*.apk/.ipk\` is the LuCI integration package; the
-            on-device upgrade script installs this package only and does not
-            replace \`/usr/bin/lucky\`.
-          - Built with OpenWrt 25.12.7 (apk) and 23.05.5 (ipk) x86_64 SDKs.
-          - Verify with \`sha256sum -c sha256sums.txt\`.
-          EOF
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --title "$TAG" --notes-file "$notes"
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "release $tag already exists; published versions are immutable" >&2
+            exit 1
           fi
+          notes="$(cat <<'EOF'
+          Independently built from this repository's source for OpenWrt 25.12.7 x86_64 firmware.
+
+          - `.apk` files are native OpenWrt 25.12 ADB packages (apk-tools 3.x / `ADBd` header).
+          - `.ipk` files are provided for opkg-based x86 images.
+          - This release contains ONLY the LuCI integration package and its zh-cn
+            translation. The Lucky core 3.8.1 is pinned and bundled into the
+            firmware at build time by `lucky/Makefile`; no core is downloaded or
+            replaced by these packages or by `lucky-openwrt-upgrade.sh`.
+          - Verify with `sha256sum -c sha256sums.txt` before installing.
+
+          On-device upgrade (apk / 25.12.7):
+          ```sh
+          sh lucky-openwrt-upgrade.sh
+          # or pin a version:
+          VERSION=VERSION_PLACEHOLDER sh lucky-openwrt-upgrade.sh
+          ```
+          EOF
+          )"
+          notes="$(printf '%s' "$notes" | sed "s/VERSION_PLACEHOLDER/$VERSION/g")"
+          gh release create "$tag" release/* \
+            --repo "$GH_REPO" --title "Lucky LuCI $tag (OpenWrt 25.12.7 x86_64)" \
+            --notes "$notes"

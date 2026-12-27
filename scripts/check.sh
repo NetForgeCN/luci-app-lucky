@@ -107,7 +107,19 @@ has 'shell init scripts use the full digit range' '[!A-Za-z0-9/._-]' "$INIT"
 has 'gate configdir whitelist uses the full digit range' '[!A-Za-z0-9/._-]' "$GATE"
 has 'gate validates SafeURL with the view-compatible rule' 'SafeURL must start with /' "$GATE"
 
-for f in "$GATE" "$DEFAULTS" "$INIT"; do
+# Independent packaging: native ADB .apk (25.12), no core embedded.
+PKG_SCRIPT="$ROOT/scripts/build-luci-package.sh"
+RELEASE_CI="$ROOT/.github/workflows/release.yml"
+has 'standalone packager builds native ADB apk via apk mkpkg' 'build-apk-mkpkg.sh' "$PKG_SCRIPT"
+has 'standalone packager drops +lucky from standalone depends' "grep -vx 'lucky'" "$PKG_SCRIPT"
+hasnt 'standalone packager never stages a core binary' 'DATA_DIR/usr/bin/lucky' "$PKG_SCRIPT"
+haslit 'standalone packager verifies apk-tools 3.x' '^apk-tools 3\.' "$PKG_SCRIPT"
+has 'release CI builds inside Alpine 3.23' 'alpine:3.23' "$RELEASE_CI"
+has 'release CI checks ADBd magic' 'ADBd' "$RELEASE_CI"
+hasnt 'release CI does not compile an OpenWrt SDK' 'openwrt-sdk-' "$RELEASE_CI"
+hasnt 'release CI does not mirror buddy-latest' 'buddy-latest' "$RELEASE_CI"
+
+for f in "$GATE" "$DEFAULTS" "$INIT" "$PKG_SCRIPT" "$ROOT/scripts/build-apk-mkpkg.sh" "$ROOT/lucky-openwrt-upgrade.sh"; do
 	if sh -n "$f" 2>/dev/null; then pass "shell syntax: $(basename "$f")"; else bad "shell syntax: $(basename "$f")"; fi
 done
 

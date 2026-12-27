@@ -1,16 +1,17 @@
 #!/bin/sh
-# Lucky LuCI app updater for OpenWrt (x86_64 release channel).
+# Lucky LuCI app updater for OpenWrt 25.12.7 x86_64 firmware.
 #
 # Run on the router as root:
 #   sh lucky-openwrt-upgrade.sh                       # auto-detect latest release
-#   VERSION=1.0.0-r11 sh lucky-openwrt-upgrade.sh      # pin a specific release
+#   VERSION=1.0.0-r12 sh lucky-openwrt-upgrade.sh      # pin a specific release
 #
 # What it does:
 #   1. Detects apk (OpenWrt 24.10+/25.12) or opkg (22.03/23.05).
 #   2. Resolves the latest release tag from GitHub (unless VERSION is set),
 #      downloads sha256sums.txt, and picks the matching luci-app-lucky package
-#      for this package manager. The revision is read from sha256sums.txt, so
-#      bumping PKG_RELEASE does not require changing this script.
+#      (and zh-cn translation if published) for this package manager. The
+#      revision is read from sha256sums.txt, so bumping PKG_RELEASE does not
+#      require changing this script.
 #   3. Verifies SHA-256 before installing anything.
 #   4. Backs up /etc/config/lucky and the Lucky config directory to /tmp.
 #   5. Installs/upgrades the LuCI package only, applies any .apk-new init
@@ -90,6 +91,19 @@ download "${BASE}/v${VERSION}/${PKG}" "$WORK/$PKG" || die "download failed: $PKG
 
 grep -F " $PKG" "$WORK/sha256sums.txt" > "$WORK/.verify" || \
 	die "no SHA-256 entry for $PKG"
+
+# Install the zh-cn translation too when the release publishes it.
+I18N_PKG="luci-i18n-lucky-zh-cn_${VERSION}_all.${EXT}"
+INSTALL_FILES="$WORK/$PKG"
+if grep -E "^[0-9a-fA-F]+[[:space:]]+\*?${I18N_PKG}\$" "$WORK/sha256sums.txt" >/dev/null 2>&1; then
+	log "downloading $I18N_PKG"
+	download "${BASE}/v${VERSION}/${I18N_PKG}" "$WORK/$I18N_PKG" || \
+		die "download failed: $I18N_PKG"
+	grep -F " $I18N_PKG" "$WORK/sha256sums.txt" >> "$WORK/.verify" || \
+		die "no SHA-256 entry for $I18N_PKG"
+	INSTALL_FILES="$INSTALL_FILES $WORK/$I18N_PKG"
+fi
+
 sha256sum -c "$WORK/.verify" || die "checksum verification failed"
 log "SHA-256 verified"
 
@@ -122,10 +136,12 @@ case "$PM" in
 	opkg) log "currently installed: $(opkg list-installed luci-app-lucky 2>/dev/null || echo none)" ;;
 esac
 
+# shellcheck disable=SC2086
 if [ "$PM" = "apk" ]; then
-	apk add --allow-untrusted "$WORK/$PKG" || die "apk install failed"
+	apk add --allow-untrusted $INSTALL_FILES || die "apk install failed"
 else
-	opkg install "$WORK/$PKG" || die "opkg install failed"
+	# shellcheck disable=SC2086
+	opkg install $INSTALL_FILES || die "opkg install failed"
 fi
 
 # Safety net: apk keeps protected init scripts as .apk-new; postinst normally

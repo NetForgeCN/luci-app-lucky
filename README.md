@@ -155,14 +155,14 @@ file build_dir/target-*/root-*/usr/bin/lucky     # statically linked
 
 刷机后**拔网线**启动，`/etc/init.d/lucky start` 应能起来，`:16601` 可访问。
 
-## 发布与在线更新（x86_64）
+## 发布与在线更新（OpenWrt 25.12.7 x86_64）
 
-- **发布 CI**：`.github/workflows/release.yml` 在打 `v*` tag（或手动 `Run workflow`）时触发，仅用 OpenWrt 25.12.7（apk）与 23.05.5（ipk）的 **x86_64 SDK** 构建并发布 `luci-app-lucky_*.apk/.ipk`、参考用 `lucky_*_x86_64.apk/.ipk` 与 `sha256sums.txt`。发布前先跑 `verify-bundle.py`、`test-gate.sh`、`test-upgrade.sh`、`check.sh`。
-- **在线更新脚本**：`lucky-openwrt-upgrade.sh` 在设备上运行，从 GitHub Release 拉取 `sha256sums.txt` 自动匹配当前包修订号，校验 SHA-256 后**只安装 `luci-app-lucky` 包**，备份 `/etc/config/lucky` 与配置目录，重启 rpcd/lucky，清 LuCI 缓存；**不触碰 `/usr/bin/lucky`，不更新内核**。要换核心版本仍需重编译并刷入固件。
+- **独立发版**：`.github/workflows/release.yml`（参考 `NetForgeCN/luci-app-oxidns` 的 `standalone-release.yml`）在打 `vX.Y.Z-rN` tag（与根 `Makefile` 的 `PKG_VERSION`/`PKG_RELEASE` 一致，或手动 `Run workflow`）时触发。它在 Alpine 3.23 容器里用 `apk-tools 3.x` 的 `apk mkpkg` 直接产出 OpenWrt 25.12 原生 ADB `.apk`（`ADBd` 头），并附 `.ipk` 与 `sha256sums.txt`；**不依赖 OpenWrt SDK、交叉编译工具链或固件构建库**。发布物只有本仓库的 `luci-app-lucky` 与 `luci-i18n-lucky-zh-cn` 两个包，不含内核。发布前跑完 `check.sh`（含真实 25.12 LuCI 客户端的 59 条 DOM 断言）、`verify-bundle.py`、`test-gate.sh`、`test-upgrade.sh`。
+- **在线更新脚本**：`lucky-openwrt-upgrade.sh` 在设备上运行，从 GitHub Release 拉取 `sha256sums.txt` 自动匹配当前包修订号，校验 SHA-256 后**只安装 `luci-app-lucky`（及中文翻译包）**，备份 `/etc/config/lucky` 与配置目录，重启 rpcd/lucky，清 LuCI 缓存；**不触碰 `/usr/bin/lucky`，不更新内核**。要换核心版本仍需重编译并刷入固件。
 
 ```sh
 sh lucky-openwrt-upgrade.sh                       # 自动取最新 release
-VERSION=1.0.0-r11 sh lucky-openwrt-upgrade.sh      # 固定版本
+VERSION=1.0.0-r12 sh lucky-openwrt-upgrade.sh      # 固定版本
 ```
 
 保留的每日 `bump.yml` 只更新仓库里钉死的核心版本与哈希（下次编译固件生效），与发布/在线更新互不冲突。
